@@ -1,0 +1,29 @@
+# Secrets — never commit
+.env
+app/.env
+
+# Local runtime state (sessions, SQLite, logs, watch/attach state)
+app/data/
+app/logs/
+*.db
+*.db-journal
+attached_sessions.json
+watch_sessions.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
