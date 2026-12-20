@@ -36,6 +36,14 @@ def _patch_parse_message():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _ignore_real_model_override(monkeypatch):
+    """Never read data/model_override.json from the developer's real app data."""
+    monkeypatch.setattr(
+        "src.claude.sdk_integration.load_model_override", lambda settings: None
+    )
+
+
 def _make_assistant_message(text="Test response"):
     """Create an AssistantMessage with proper structure for current SDK version."""
     return AssistantMessage(
@@ -103,6 +111,7 @@ class TestClaudeSDKManager:
             telegram_bot_token="test:token",
             telegram_bot_username="testbot",
             approved_directory=tmp_path,
+            anthropic_api_key=None,  # ignore any real key in the local .env
             claude_timeout_seconds=2,  # Short timeout for testing
             enable_mcp=False,
         )

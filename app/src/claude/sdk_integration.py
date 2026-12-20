@@ -49,6 +49,8 @@ from .exceptions import (
     ClaudeTimeoutError,
 )
 from .monitor import _is_claude_internal_path, check_bash_directory_boundary
+from .desktop_gateway import refresh_from_desktop
+from .model_override import load_model_override
 
 logger = structlog.get_logger()
 
@@ -399,6 +401,44 @@ class ClaudeSDKManager:
         else:
             logger.info("No API key provided, using existing Claude CLI authentication")
 
+        # Values from .env. When the Claude desktop app is running, its live
+        # gateway credentials override these per turn (refresh_gateway_env).
+        self._env_gateway: Dict[str, Optional[str]] = {
+            "ANTHROPIC_API_KEY": config.anthropic_api_key_str or None,
+            "ANTHROPIC_BASE_URL": os.environ.get("ANTHROPIC_BASE_URL") or None,
+            "ANTHROPIC_AUTH_TOKEN": None,
+        }
+        self._gateway_info: Optional[Dict[str, str]] = None
+
+        # A model picked with /model in the bot outranks CLAUDE_MODEL from .env.
+        override = load_model_override(config)
+        if override:
+            config.claude_model = override
+            logger.info("Using model selected in the bot", model=override)
+
+    def refresh_gateway_env(self) -> Dict[str, str]:
+        """Follow the desktop app's inference gateway when it is running.
+
+        The Claude desktop app injects ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL
+        into its own CLI children; re-reading them every turn means a gateway
+        change made in the desktop app is picked up without editing .env.
+        When no desktop CLI process is alive the .env values are restored.
+        """
+        try:
+            info = refresh_from_desktop(self._env_gateway)
+        except Exception as exc:
+            logger.debug("Desktop gateway refresh failed", error=str(exc))
+            return self._gateway_info or {}
+        if info != self._gateway_info:
+            self._gateway_info = info
+            logger.info(
+                "Claude SDK gateway credentials",
+                source=info["source"],
+                base_url=info["base_url"],
+                key=info["key"],
+            )
+        return info
+
     def _is_retryable_error(self, exc: BaseException) -> bool:
         """Return True for transient errors that warrant a retry.
         asyncio.TimeoutError is intentional (user-configured timeout) — not retried.
@@ -425,6 +465,11 @@ class ClaudeSDKManager:
     ) -> ClaudeResponse:
         """Execute Claude Code command via SDK."""
         start_time = asyncio.get_event_loop().time()
+
+        # Follow the desktop app's gateway (if it is running) before spawning
+        # the CLI, so a gateway/key change there needs no .env edit or restart.
+        if self.config.claude_dynamic_gateway:
+            await asyncio.to_thread(self.refresh_gateway_env)
 
         logger.info(
             "Starting Claude SDK command",

@@ -6,6 +6,7 @@ delegates to existing full-featured handlers.
 """
 
 import asyncio
+import os
 import re
 import time
 import uuid
@@ -21,8 +22,10 @@ from telegram import (
     InputMediaPhoto,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -34,8 +37,9 @@ from ..claude.sdk_integration import StreamUpdate
 from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from .commands import effort_command, restart_command, sync_threads
+from .menu import MENU_LABEL_TO_COMMAND, main_menu_keyboard
 from .utils.draft_streamer import DraftStreamer, generate_draft_id
-from .utils.effort import EFFORT_LEVELS, EFFORT_STATE_KEY, get_effort
+from .utils.effort import EFFORT_LEVELS, EFFORT_STATE_KEY, get_effort, set_effort
 from .utils.error_messages import _format_error_message
 from .utils.html_format import escape_html
 from .utils.image_extractor import (
@@ -47,6 +51,23 @@ from .utils.quote_prompt import build_user_prompt
 from .utils.working_directory import _update_working_directory_from_claude_response
 
 logger = structlog.get_logger()
+
+
+async def _answer_query(query, text: Optional[str] = None, show_alert: bool = False) -> None:
+    """Answer a callback query, ignoring expired/invalid query ids.
+
+    Bale (like Telegram) rejects answers to queries older than a few minutes
+    with BadRequest ("Query is too old...").  After a long Claude turn the
+    spinner is already gone, so the failure is harmless and must not bubble
+    up to the global error handler.
+    """
+    try:
+        if text is None:
+            await query.answer()
+        else:
+            await query.answer(text, show_alert=show_alert)
+    except BadRequest as exc:
+        logger.debug("Ignored callback answer failure", error=str(exc))
 
 _MEDIA_TYPE_MAP = {
     "png": "image/png",
@@ -320,7 +341,7 @@ class MessageOrchestrator:
         query = update.callback_query
         if query:
             try:
-                await query.answer()
+                await _answer_query(query)
             except Exception:
                 pass
             if query.message:
@@ -345,12 +366,15 @@ class MessageOrchestrator:
             ("new", self.agentic_new),
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
-            ("effort", effort_command),
+            ("effort", self.agentic_effort),
+            ("model", self.agentic_model),
             ("repo", self.agentic_repo),
             ("sessions", self.agentic_sessions),
             ("attach", self.agentic_attach),
             ("history", self.agentic_history),
             ("watch", self.agentic_watch),
+            ("menu", self.agentic_menu),
+            ("help", self.agentic_menu),
             ("restart", restart_command),
         ]
         if self.settings.enable_project_threads:
@@ -361,6 +385,15 @@ class MessageOrchestrator:
 
         for cmd, handler in handlers:
             app.add_handler(CommandHandler(cmd, self._inject_deps(handler)))
+
+        # Main-menu keyboard buttons (plain text == button label) — dispatched
+        # to the matching command; registered before the plain-text handler.
+        app.add_handler(
+            MessageHandler(
+                filters.Text(list(MENU_LABEL_TO_COMMAND)),
+                self._inject_deps(self._handle_menu_button),
+            )
+        )
 
         # Text messages -> Claude
         app.add_handler(
@@ -428,11 +461,43 @@ class MessageOrchestrator:
             )
         )
 
+        # /new folder-picker callbacks
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_newdir_callback),
+                pattern=r"^newdir:",
+            )
+        )
+
         # Attach-to-Claude-Code-session callbacks (/sessions list buttons)
         app.add_handler(
             CallbackQueryHandler(
                 self._inject_deps(self._handle_session_callback),
                 pattern=r"^sess:",
+            )
+        )
+
+        # Model-picker callbacks (/model buttons)
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_model_callback),
+                pattern=r"^model:",
+            )
+        )
+
+        # Effort-picker callbacks (/effort buttons)
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_effort_callback),
+                pattern=r"^effort:",
+            )
+        )
+
+        # Watch stop button (/watch confirmation)
+        app.add_handler(
+            CallbackQueryHandler(
+                self._inject_deps(self._handle_watch_callback),
+                pattern=r"^watch:",
             )
         )
 
@@ -501,10 +566,12 @@ class MessageOrchestrator:
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("effort", "Set Claude reasoning effort"),
+                BotCommand("model", "Select Claude model"),
                 BotCommand("repo", "List repos / switch workspace"),
                 BotCommand("sessions", "Attach to a Claude Code session"),
                 BotCommand("history", "Replay a session's recent messages"),
                 BotCommand("watch", "Live-follow a session's replies"),
+                BotCommand("menu", "منوی اصلی"),
                 BotCommand("restart", "Restart the bot"),
             ]
             if self.settings.enable_project_threads:
@@ -576,36 +643,177 @@ class MessageOrchestrator:
         current_dir = context.user_data.get(
             "current_directory", self.settings.approved_directory
         )
-        dir_display = f"<code>{current_dir}/</code>"
+        session_id = context.user_data.get("claude_session_id")
+        session_label = (
+            f"<code>{escape_html(str(session_id)[:8])}</code>"
+            if session_id
+            else "بدون سشن فعال"
+        )
+        model_label = self.settings.claude_model or "پیش‌فرض"
 
         safe_name = escape_html(user.first_name)
         await update.message.reply_text(
-            f"Hi {safe_name}! I'm your AI coding assistant.\n"
-            f"Just tell me what you need — I can read, write, and run code.\n\n"
-            f"Working in: {dir_display}\n"
-            f"Commands: /new (reset) · /status · /effort"
-            f"{sync_line}",
+            f"سلام {safe_name} 👋\n\n"
+            "✨ <b>Claude Code Remote</b>\n"
+            "از همین‌جا Claude Code را روی سیستمت کنترل کن.\n\n"
+            f"📂 <code>{escape_html(str(current_dir))}</code>\n"
+            f"🧵 سشن: {session_label}\n"
+            f"🤖 مدل: <code>{escape_html(model_label)}</code>"
+            f"{sync_line}\n\n"
+            "دکمه‌های پایین را بزن یا فقط پیامت را بنویس.",
             parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
         )
 
-    async def agentic_new(
-        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    async def _link_desktop_session(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        session_id: Optional[str],
+        cwd: Any,
+        prompt: Optional[str] = None,
     ) -> None:
-        """Reset session, one-line confirmation."""
+        """Make a bot-created session show up in the desktop app's sidebar."""
+        if not session_id or not getattr(self.settings, "claude_desktop_session_sync", True):
+            return
+        try:
+            from ..claude.desktop_sessions import link_session_to_desktop
+
+            await asyncio.to_thread(
+                link_session_to_desktop,
+                session_id,
+                str(cwd),
+                prompt,
+                None,
+                self.settings.claude_model,
+            )
+        except Exception as e:  # pragma: no cover - never break a reply
+            logger.debug("Desktop session link skipped", error=str(e))
+
+    async def _reset_session_for(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        target_dir: Optional[Path] = None,
+    ) -> None:
+        """Start a fresh session (optionally in *target_dir*) and drop any attach."""
         context.user_data["claude_session_id"] = None
         context.user_data["session_started"] = True
         context.user_data["force_new_session"] = True
+        if target_dir is not None:
+            context.user_data["current_directory"] = target_dir
 
         # Forget a persisted /sessions attachment so a restart stays on /new
         state_path = self._attach_state_path()
         if state_path is not None:
             from ..claude.external_sessions import save_attach_state
 
-            await asyncio.to_thread(
-                save_attach_state, state_path, update.effective_user.id, None
-            )
+            await asyncio.to_thread(save_attach_state, state_path, user_id, None)
 
-        await update.message.reply_text("Session reset. What's next?")
+    async def agentic_new(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/new [folder] or menu button — start a fresh session in a chosen project folder."""
+        from ..claude.external_sessions import approved_dir_for
+
+        base = self.settings.approved_directory
+        tail = self._command_tail(update, "new").strip().strip('"').strip("'")
+        user_id = update.effective_user.id
+
+        if tail:
+            candidate = Path(tail)
+            if not candidate.is_absolute():
+                candidate = base / tail
+            target = await asyncio.to_thread(
+                approved_dir_for, str(candidate), base
+            )
+            if target is None:
+                await update.message.reply_text(
+                    f"پوشه پیدا نشد یا بیرون از مسیر مجاز است: <code>{escape_html(tail)}</code>",
+                    parse_mode="HTML",
+                )
+                return
+            await self._reset_session_for(context, user_id, target)
+            await update.message.reply_text(
+                f"🆕 سشن جدید در <code>{escape_html(str(target))}</code> آماده است — چه کاری شروع کنم؟",
+                parse_mode="HTML",
+            )
+            return
+
+        # No folder given — show the project folders as buttons.
+        try:
+            entries = sorted(
+                [d for d in base.iterdir() if d.is_dir() and not d.name.startswith(".")],
+                key=lambda d: d.name.lower(),
+            )
+        except OSError:
+            entries = []
+
+        current_dir = context.user_data.get("current_directory", base)
+        rows: List[List[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    f"📂 همین پوشه ({current_dir.name or 'ریشه'})",
+                    callback_data="newdir:__current__",
+                )
+            ]
+        ]
+        for i in range(0, min(len(entries), 30), 2):
+            row = []
+            for d in entries[i : i + 2]:
+                data = f"newdir:{d.name}"
+                if len(data.encode("utf-8")) > 60:
+                    continue
+                row.append(InlineKeyboardButton(d.name, callback_data=data))
+            if row:
+                rows.append(row)
+
+        await update.message.reply_text(
+            "🆕 <b>سشن جدید</b>\nپوشهٔ پروژه را انتخاب کن:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    async def _handle_newdir_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle newdir: callbacks — start a fresh session in the chosen folder."""
+        from ..claude.external_sessions import approved_dir_for
+
+        query = update.callback_query
+        await _answer_query(query)
+        choice = (query.data or "").split(":", 1)[-1]
+        base = self.settings.approved_directory
+        if choice == "__current__":
+            target = context.user_data.get("current_directory", base)
+        else:
+            target = await asyncio.to_thread(
+                approved_dir_for, str(base / choice), base
+            )
+        if target is None or not Path(target).is_dir():
+            try:
+                await query.edit_message_text(
+                    f"پوشه پیدا نشد: <code>{escape_html(choice)}</code>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            return
+        await self._reset_session_for(context, query.from_user.id, Path(target))
+        try:
+            await query.edit_message_text(
+                f"🆕 سشن جدید در <code>{escape_html(str(target))}</code> آماده است — چه کاری شروع کنم؟",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger:
+            await audit_logger.log_command(
+                user_id=query.from_user.id,
+                command="new",
+                args=[Path(target).name],
+                success=True,
+            )
 
     async def agentic_status(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -619,6 +827,7 @@ class MessageOrchestrator:
         session_id = context.user_data.get("claude_session_id")
         session_status = f"active ({session_id[:8]})" if session_id else "none"
         effort = get_effort(context) or "default"
+        model_label = self.settings.claude_model or "default"
 
         # Cost info
         cost_str = ""
@@ -628,13 +837,366 @@ class MessageOrchestrator:
                 user_status = rate_limiter.get_user_status(update.effective_user.id)
                 cost_usage = user_status.get("cost_usage", {})
                 current_cost = cost_usage.get("current", 0.0)
-                cost_str = f" · Cost: ${current_cost:.2f}"
+                cost_str = f"\n💰 Cost: ${current_cost:.2f}"
             except Exception:
                 pass
 
         await update.message.reply_text(
-            f"📂 {dir_display} · Session: {session_status} · Effort: {effort}{cost_str}"
+            "📊 <b>وضعیت</b>\n"
+            f"📂 <code>{escape_html(str(dir_display))}</code>\n"
+            f"🧵 Session: {session_status}\n"
+            f"🎚 Effort: {effort}\n"
+            f"🤖 Model: {escape_html(model_label)}{cost_str}",
+            parse_mode="HTML",
         )
+
+    # --- Model picker (/model) ---
+
+    def _gateway_sdk_manager(self, context: ContextTypes.DEFAULT_TYPE) -> Any:
+        integration = context.bot_data.get("claude_integration")
+        if integration is None:
+            integration = self.deps.get("claude_integration")
+        return getattr(integration, "sdk_manager", None)
+
+    async def _refresh_gateway_env(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Re-read the desktop app's gateway credentials before listing models."""
+        sdk_manager = self._gateway_sdk_manager(context)
+        if sdk_manager is None or not hasattr(sdk_manager, "refresh_gateway_env"):
+            return
+        try:
+            await asyncio.to_thread(sdk_manager.refresh_gateway_env)
+        except Exception as exc:
+            logger.debug("Gateway refresh failed", error=str(exc))
+
+    async def _gateway_models(
+        self, context: ContextTypes.DEFAULT_TYPE, *, force: bool = False
+    ) -> Optional[List[Dict[str, Any]]]:
+        """All models the active gateway offers, or None when unreachable."""
+        from ..claude.desktop_gateway import list_gateway_models
+
+        await self._refresh_gateway_env(context)
+        try:
+            return await asyncio.to_thread(
+                list_gateway_models, None, None, force=force
+            )
+        except Exception as exc:
+            logger.info("Could not list gateway models", error=str(exc))
+            return None
+
+    async def _apply_model_choice(
+        self, context: ContextTypes.DEFAULT_TYPE, model: Optional[str]
+    ) -> str:
+        """Set + persist the model override; return the confirmation text."""
+        from ..claude.model_override import save_model_override
+
+        self.settings.claude_model = model or None
+        sdk_manager = self._gateway_sdk_manager(context)
+        sdk_config = getattr(sdk_manager, "config", None) if sdk_manager else None
+        if sdk_config is not None and sdk_config is not self.settings:
+            try:
+                sdk_config.claude_model = model or None
+            except Exception:
+                pass
+        try:
+            await asyncio.to_thread(save_model_override, self.settings, model)
+        except Exception as exc:
+            logger.warning("Could not persist model override", error=str(exc))
+        if model:
+            return f"✅ مدل روی <code>{escape_html(model)}</code> تنظیم شد."
+        env_default = os.environ.get("CLAUDE_MODEL")
+        fallback = (
+            f" (<code>{escape_html(env_default)}</code>)"
+            if env_default
+            else " (پیش‌فرض CLI)"
+        )
+        return f"↩️ مدل به پیش‌فرض برگشت{fallback}."
+
+    async def _audit_model(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        args: List[str],
+        success: bool,
+    ) -> None:
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger:
+            await audit_logger.log_command(
+                user_id=update.effective_user.id,
+                command="model",
+                args=args,
+                success=success,
+            )
+
+    async def agentic_model(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/model [<id> | default | list] — pick the model the gateway offers."""
+        from ..claude.desktop_gateway import claude_models
+
+        args = list(context.args or [])
+        unreachable = (
+            "❌ نتوانستم فهرست مدل‌های گیت‌وی را بگیرم. مطمئن شو اپ "
+            "دسکتاپ Claude باز است (یا ANTHROPIC_BASE_URL / "
+            "ANTHROPIC_API_KEY تنظیم شده‌اند)."
+        )
+
+        if args and len(args) == 1 and args[0].lower() == "list":
+            models = await self._gateway_models(context, force=True)
+            if not models:
+                await update.message.reply_text(unreachable)
+                return
+            claude_ids = {m["id"] for m in claude_models(models)}
+            claude_part = [m["id"] for m in models if m["id"] in claude_ids]
+            other_part = [m["id"] for m in models if m["id"] not in claude_ids]
+            text = (
+                "🤖 <b>مدل‌های گیت‌وی</b>\n\nClaude:\n<code>"
+                + "\n".join(escape_html(x) for x in claude_part)
+                + "</code>"
+            )
+            if other_part:
+                text += (
+                    "\n\nسایر:\n<code>"
+                    + "\n".join(escape_html(x) for x in other_part)
+                    + "</code>"
+                )
+            text += "\n\nانتخاب: <code>/model &lt;id&gt;</code> یا دکمه‌های /model."
+            await update.message.reply_text(text, parse_mode="HTML")
+            return
+
+        if args and len(args) == 1 and args[0].lower() in {"default", "reset", "off"}:
+            text = await self._apply_model_choice(context, None)
+            await update.message.reply_text(text, parse_mode="HTML")
+            await self._audit_model(update, context, args, True)
+            return
+
+        if args:
+            requested = " ".join(args).strip()
+            models = await self._gateway_models(context)
+            if models is not None:
+                known = {m["id"] for m in models}
+                if requested not in known:
+                    await update.message.reply_text(
+                        f"❌ مدل <code>{escape_html(requested)}</code> در فهرست گیت‌وی نیست.\n"
+                        "/model را بزن تا از دکمه‌ها انتخاب کنی یا /model list را ببین.",
+                        parse_mode="HTML",
+                    )
+                    await self._audit_model(update, context, args, False)
+                    return
+            text = await self._apply_model_choice(context, requested)
+            await update.message.reply_text(text, parse_mode="HTML")
+            await self._audit_model(update, context, args, True)
+            return
+
+        models = await self._gateway_models(context)
+        if models is None:
+            await update.message.reply_text(
+                unreachable
+                + "\nانتخاب مستقیم: <code>/model &lt;id&gt;</code> یا <code>/model default</code>.",
+                parse_mode="HTML",
+            )
+            return
+
+        current = self.settings.claude_model
+        rows: List[List[InlineKeyboardButton]] = []
+        for m in claude_models(models):
+            mid = m["id"]
+            mark = "✅ " if mid == current else ""
+            paid = "💳 " if m.get("billing") == "purchased_credits" else ""
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{mark}{paid}{mid}", callback_data=f"model:{mid}"
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    ("✅ " if not current else "") + "پیش‌فرض",
+                    callback_data="model:__default__",
+                )
+            ]
+        )
+        await update.message.reply_text(
+            "🤖 <b>انتخاب مدل</b>\n"
+            f"مدل فعلی: <code>{escape_html(current or 'پیش‌فرض')}</code>\n\n"
+            "یکی از دکمه‌ها را بزن؛ 💳 یعنی فقط از اعتبار خریداری‌شده.",
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode="HTML",
+        )
+
+    async def _handle_model_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle model: callbacks — the user tapped a model button."""
+        query = update.callback_query
+        await _answer_query(query)
+        choice = (query.data or "").split(":", 1)[-1]
+        model = None if choice == "__default__" else choice
+        text = await self._apply_model_choice(context, model)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML")
+        except Exception:
+            try:
+                await query.message.reply_text(text, parse_mode="HTML")
+            except Exception:
+                pass
+        await self._audit_model(update, context, [choice], True)
+
+    # --- Effort picker (/effort) ---
+
+    def _apply_effort(
+        self, context: ContextTypes.DEFAULT_TYPE, level: Optional[str]
+    ) -> str:
+        set_effort(context, level)  # type: ignore[arg-type]
+        if level:
+            return f"✅ میزان تلاش روی <code>{escape_html(level)}</code> تنظیم شد."
+        return "↩️ میزان تلاش به پیش‌فرض برگشت."
+
+    async def _audit_effort(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        args: List[str],
+        success: bool,
+    ) -> None:
+        audit_logger = context.bot_data.get("audit_logger")
+        if audit_logger:
+            await audit_logger.log_command(
+                user_id=update.effective_user.id,
+                command="effort",
+                args=args,
+                success=success,
+            )
+
+    async def agentic_effort(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/effort [low|medium|high|xhigh|max|default] — buttons or direct set."""
+        args = list(context.args or [])
+        if args:
+            requested = args[0].lower()
+            valid = (*EFFORT_LEVELS, "default")
+            if len(args) != 1 or requested not in valid:
+                await update.message.reply_text(
+                    "❌ مقدار نامعتبر.\n"
+                    "یکی از low/medium/high/xhigh/max/default را بده "
+                    "یا /effort را بدون آرگومان بزن.",
+                    parse_mode="HTML",
+                )
+                return
+            text = self._apply_effort(
+                context, None if requested == "default" else requested
+            )
+            await update.message.reply_text(text, parse_mode="HTML")
+            await self._audit_effort(update, context, args, True)
+            return
+
+        current = get_effort(context)
+        rows: List[List[InlineKeyboardButton]] = []
+        for lvl in EFFORT_LEVELS:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{'✅ ' if current == lvl else ''}{lvl}",
+                        callback_data=f"effort:{lvl}",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    ("✅ " if not current else "") + "پیش‌فرض",
+                    callback_data="effort:default",
+                )
+            ]
+        )
+        await update.message.reply_text(
+            "🎚 <b>میزان تلاش (Effort)</b>\n"
+            f"فعلی: <code>{escape_html(current or 'پیش‌فرض')}</code>\n\n"
+            "یکی را انتخاب کن:",
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode="HTML",
+        )
+
+    async def _handle_effort_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle effort: callbacks — the user tapped an effort button."""
+        query = update.callback_query
+        await _answer_query(query)
+        choice = (query.data or "").split(":", 1)[-1].lower()
+        text = "❌ مقدار نامعتبر."
+        if choice in (*EFFORT_LEVELS, "default"):
+            text = self._apply_effort(
+                context, None if choice == "default" else choice
+            )
+        try:
+            await query.edit_message_text(text, parse_mode="HTML")
+        except Exception:
+            pass
+        await self._audit_effort(update, context, [choice], True)
+
+    # --- Main menu (/menu, /help and the bottom keyboard) ---
+
+    @staticmethod
+    def _command_tail(update: Update, command: str) -> str:
+        """Text typed after ``/command``; '' for a keyboard button or other text."""
+        text = (update.message.text or "").strip() if update.message else ""
+        if not text.startswith("/"):
+            return ""
+        parts = text.split(maxsplit=1)
+        head = parts[0].lstrip("/").split("@", 1)[0].lower()
+        if head != command.lower():
+            return ""
+        return parts[1].strip() if len(parts) > 1 else ""
+
+    async def agentic_menu(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/menu (and /help) — main keyboard plus a short guide."""
+        current_model = self.settings.claude_model or "پیش‌فرض"
+        await update.message.reply_text(
+            "✨ <b>منوی اصلی</b>\n\n"
+            "🗂 <b>سشن‌ها</b> — انتخاب و ادامهٔ سشن‌های Claude Code\n"
+            "🆕 <b>سشن جدید</b> — شروع تازه\n"
+            "📜 <b>تاریخچه</b> — پیام‌های قبلی همین سشن\n"
+            "👁 <b>واچ</b> — پیام‌های زندهٔ سشن انتخاب‌شده\n"
+            "🤖 <b>مدل</b> — انتخاب مدل از مدل‌های گیت‌وی\n"
+            "🎚 <b>افورت</b> — میزان تلاش استدلال\n"
+            "📊 <b>وضعیت</b> · 📂 <b>ریپو</b> · 🔄 <b>ری‌استارت</b>\n\n"
+            f"🤖 مدل فعلی: <code>{escape_html(current_model)}</code>\n"
+            "هر پیامی بنویسی مستقیم به Claude می‌رود.",
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
+        )
+
+    async def _handle_menu_button(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Dispatch a main-menu keyboard button to the matching command."""
+        label = (update.message.text or "").strip() if update.message else ""
+        command = MENU_LABEL_TO_COMMAND.get(label)
+        if not command:
+            return
+        dispatch = {
+            "sessions": self.agentic_sessions,
+            "new": self.agentic_new,
+            "history": self.agentic_history,
+            "watch": self.agentic_watch,
+            "model": self.agentic_model,
+            "effort": self.agentic_effort,
+            "status": self.agentic_status,
+            "repo": self.agentic_repo,
+            "restart": restart_command,
+            "menu": self.agentic_menu,
+        }
+        handler = dispatch.get(command)
+        if handler is not None:
+            await handler(update, context)
+        # Groups are dispatched independently in PTB: without this stop the
+        # same text would also reach the plain-text (group 10) Claude handler.
+        raise ApplicationHandlerStop
 
     def _get_verbose_level(self, context: ContextTypes.DEFAULT_TYPE) -> int:
         """Return effective verbose level: per-user override or global default."""
@@ -1014,6 +1576,12 @@ class MessageOrchestrator:
     ) -> None:
         """Direct Claude passthrough. Simple progress. No suggestions."""
         user_id = update.effective_user.id
+        # Defense in depth: a tapped main-menu button is a plain text message
+        # whose text equals the button label.  It must never reach Claude.
+        raw_text = (update.message.text or "").strip() if update.message else ""
+        if raw_text in MENU_LABEL_TO_COMMAND:
+            logger.info("Ignored menu label in plain-text handler", label=raw_text)
+            return
         # Include reply/quote context so Claude sees the fragment the user is
         # responding to, not just their new text.
         message_text = build_user_prompt(update.message)
@@ -1131,6 +1699,9 @@ class MessageOrchestrator:
                 context.user_data["force_new_session"] = False
 
             context.user_data["claude_session_id"] = claude_response.session_id
+            await self._link_desktop_session(
+                context, claude_response.session_id, current_dir, message_text
+            )
 
             # Track directory changes
             _update_working_directory_from_claude_response(
@@ -1681,7 +2252,7 @@ class MessageOrchestrator:
         /repo          — list subdirectories with git indicators
         /repo <name>   — switch to that directory, resume session if available
         """
-        args = update.message.text.split()[1:] if update.message.text else []
+        args = self._command_tail(update, "repo").split()
         base = self.settings.approved_directory
         current_dir = context.user_data.get("current_directory", base)
 
@@ -1783,33 +2354,67 @@ class MessageOrchestrator:
     ) -> None:
         """/sessions [query] — list Claude Code sessions on this machine to attach to."""
         from ..claude.external_sessions import (
+            approved_dir_for,
             format_age,
             list_attachable_sessions,
             live_session_ids,
+            live_sessions,
             session_title,
         )
 
-        text = update.message.text or ""
-        parts = text.split(maxsplit=1)
-        query = parts[1].strip() if len(parts) > 1 else None
+        tail = self._command_tail(update, "sessions")
+        query = tail or None
 
         sessions = await asyncio.to_thread(
             list_attachable_sessions, self.settings.approved_directory, query, 10
         )
+        live_rows = await asyncio.to_thread(live_sessions)
+        live = {d["sessionId"] for d in live_rows}
+
+        # Live section: what is running right now (desktop app / CLI sessions).
+        live_blocks: List[str] = []
+        keyboard_rows: List[List[InlineKeyboardButton]] = []
+        for d in live_rows[:5]:
+            lsid = str(d.get("sessionId") or "")
+            lcwd = await asyncio.to_thread(
+                approved_dir_for, d.get("cwd"), self.settings.approved_directory
+            )
+            if not lsid or lcwd is None:
+                continue
+            status = str(d.get("status") or "?")
+            icon = "⚡" if status == "busy" else "💤"
+            lname = " ".join(str(d.get("name") or "").split()) or lsid[:8]
+            live_blocks.append(
+                f"{icon} <b>{escape_html(lname[:60])}</b>\n"
+                f"    {escape_html(lcwd.name)} · {escape_html(status)} · "
+                f"{format_age(d.get('updatedAt'))} · <code>{lsid[:8]}</code>"
+            )
+            keyboard_rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"👁 {icon} {lname[:30]}", callback_data=f"watch:{lsid}"
+                    )
+                ]
+            )
+
         if not sessions:
             suffix = (
                 f" matching <code>{escape_html(query)}</code>" if query else ""
             )
-            await update.message.reply_text(
+            text = (
                 f"No Claude Code sessions found{suffix} under "
-                f"<code>{escape_html(str(self.settings.approved_directory))}</code>.",
+                f"<code>{escape_html(str(self.settings.approved_directory))}</code>."
+            )
+            if live_blocks:
+                text = "🟢 <b>در حال اجرا</b>\n" + "\n".join(live_blocks) + "\n\n" + text
+            await update.message.reply_text(
+                text,
                 parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None,
             )
             return
 
-        live = await asyncio.to_thread(live_session_ids)
         lines: List[str] = []
-        keyboard_rows: List[List[InlineKeyboardButton]] = []
         for i, s in enumerate(sessions, 1):
             title = session_title(s)
             project = Path(s.cwd).name if s.cwd else "?"
@@ -1830,10 +2435,18 @@ class MessageOrchestrator:
                 ]
             )
 
+        header = ""
+        if live_blocks:
+            header = (
+                "🟢 <b>در حال اجرا</b> — دکمه‌اش را بزن تا زنده واچش کنی\n"
+                + "\n".join(live_blocks)
+                + "\n\n"
+            )
         await update.message.reply_text(
-            "<b>Claude Code sessions</b>\n"
-            "Tap one to continue it from here, or <code>/attach &lt;id&gt;</code>. "
-            "Old sessions: <code>/sessions &lt;word&gt;</code>.\n\n"
+            header
+            + "🗂 <b>سشن‌های Claude Code</b>\n"
+            "یکی را بزن تا از همین‌جا ادامه دهی · <code>/attach &lt;id&gt;</code>\n"
+            "قدیمی‌ها: <code>/sessions &lt;کلمه&gt;</code>\n\n"
             + "\n".join(lines),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(keyboard_rows),
@@ -1860,7 +2473,7 @@ class MessageOrchestrator:
     ) -> None:
         """Handle sess: callbacks — attach to the tapped Claude Code session."""
         query = update.callback_query
-        await query.answer()
+        await _answer_query(query)
         session_id = (query.data or "").split(":", 1)[-1]
         _, message = await self._attach_external_session(
             query.from_user.id, session_id, context
@@ -1951,7 +2564,7 @@ class MessageOrchestrator:
         )
 
         user_id = update.effective_user.id
-        tokens = (update.message.text or "").split()[1:]
+        tokens = self._command_tail(update, "history").split()
 
         count = DEFAULT_HISTORY_COUNT
         identifier: Optional[str] = None
@@ -2093,7 +2706,7 @@ class MessageOrchestrator:
         user_id = update.effective_user.id
         chat = update.effective_chat
         chat_id = chat.id if chat is not None else user_id
-        tokens = (update.message.text or "").split()[1:]
+        tokens = self._command_tail(update, "watch").split()
         arg = tokens[0].strip() if tokens else ""
 
         watcher = context.bot_data.get("session_watcher")
@@ -2174,12 +2787,100 @@ class MessageOrchestrator:
             else "⚪ الان live نیست؛ به‌محض اجرا شدن، پاسخ‌های جدید فرستاده می‌شوند."
         )
         await update.message.reply_text(
-            f"🔴 واچ زنده روشن شد — {title[:80]}\n"
-            f"🆔 {sid[:8]} · 📂 {cwd}\n"
+            f"🔴 واچ زنده روشن شد — {escape_html(title[:80])}\n"
+            f"🆔 <code>{sid[:8]}</code> · 📂 <code>{escape_html(str(cwd))}</code>\n"
             f"{state_line}\n"
-            "فقط پاسخ‌های متنی Claude فرستاده می‌شود. پایان هر نوبت و بسته‌شدن سشن هم جدا خبر داده می‌شود. "
-            "خاموش‌کردن: /watch off"
+            "فقط پاسخ‌های متنی Claude فرستاده می‌شود. پایان هر نوبت و بسته‌شدن سشن هم جدا خبر داده می‌شود.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⏹ توقف واچ", callback_data="watch:off")]]
+            ),
         )
+
+    async def _handle_watch_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle watch: callbacks — the stop button on a watch confirmation."""
+        from ..claude.external_sessions import (
+            approved_dir_for,
+            find_session,
+            live_session_ids,
+            session_title,
+        )
+
+        query = update.callback_query
+        await _answer_query(query)
+        watcher = context.bot_data.get("session_watcher")
+        choice = (query.data or "").split(":", 1)[-1].strip()
+        if choice and choice != "off":
+            # Live-list button: start watching this session's replies.
+            if watcher is None:
+                return
+            info = await asyncio.to_thread(find_session, choice)
+            if info is None:
+                try:
+                    await query.edit_message_text(
+                        f"سشن پیدا نشد: <code>{escape_html(choice[:12])}</code>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                return
+            cwd = await asyncio.to_thread(
+                approved_dir_for, info.cwd, self.settings.approved_directory
+            )
+            if cwd is None:
+                try:
+                    await query.edit_message_text(
+                        "این سشن بیرون از مسیر مجاز است و واچ نمی‌شود."
+                    )
+                except Exception:
+                    pass
+                return
+            title = session_title(info)
+            chat_id = query.message.chat.id if query.message else query.from_user.id
+            await asyncio.to_thread(
+                watcher.add_watch, query.from_user.id, chat_id, info.session_id, str(cwd), title
+            )
+            is_live = info.session_id in (await asyncio.to_thread(live_session_ids))
+            audit_logger = context.bot_data.get("audit_logger")
+            if audit_logger:
+                await audit_logger.log_command(
+                    user_id=query.from_user.id,
+                    command="watch",
+                    args=[info.session_id[:8]],
+                    success=True,
+                )
+            state_line = (
+                "🟢 الان live است — پاسخ‌ها همین‌طور که می‌آیند اینجا فرستاده می‌شوند."
+                if is_live
+                else "⚪ الان live نیست؛ به‌محض اجرا شدن، پاسخ‌های جدید فرستاده می‌شوند."
+            )
+            text = (
+                f"🔴 واچ زنده روشن شد — {escape_html(title[:80])}\n"
+                f"🆔 <code>{info.session_id[:8]}</code> · 📂 <code>{escape_html(str(cwd))}</code>\n"
+                f"{state_line}"
+            )
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⏹ توقف واچ", callback_data="watch:off")]]
+            )
+            try:
+                await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+            except Exception:
+                await query.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+            return
+
+        removed = False
+        if watcher is not None:
+            try:
+                removed = bool(watcher.remove_watch(query.from_user.id))
+            except Exception:
+                removed = False
+        text = "⏹ واچ زنده خاموش شد." if removed else "واچ زنده‌ای فعال نبود."
+        try:
+            await query.edit_message_text(text)
+        except Exception:
+            pass
 
     async def _handle_stop_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -2190,22 +2891,22 @@ class MessageOrchestrator:
 
         # Only the requesting user can stop their own request
         if query.from_user.id != target_user_id:
-            await query.answer(
+            await _answer_query(query, 
                 "Only the requesting user can stop this.", show_alert=True
             )
             return
 
         active = self._active_requests.get(target_user_id)
         if not active:
-            await query.answer("Already completed.", show_alert=False)
+            await _answer_query(query, "Already completed.", show_alert=False)
             return
         if active.interrupted:
-            await query.answer("Already stopping...", show_alert=False)
+            await _answer_query(query, "Already stopping...", show_alert=False)
             return
 
         active.interrupt_event.set()
         active.interrupted = True
-        await query.answer("Stopping...", show_alert=False)
+        await _answer_query(query, "Stopping...", show_alert=False)
 
         try:
             await active.progress_msg.edit_text("Stopping...", reply_markup=None)
@@ -2305,20 +3006,20 @@ class MessageOrchestrator:
 
         pending = self._pending_tool_approvals.get(request_id)
         if pending is None:
-            await query.answer("Already handled.", show_alert=False)
+            await _answer_query(query, "Already handled.", show_alert=False)
             return
 
         if query.from_user.id != pending.user_id:
-            await query.answer("Only the requesting user can respond.", show_alert=True)
+            await _answer_query(query, "Only the requesting user can respond.", show_alert=True)
             return
 
         if pending.future.done():
-            await query.answer("Already handled.", show_alert=False)
+            await _answer_query(query, "Already handled.", show_alert=False)
             return
 
         approved = action == "allow"
         pending.future.set_result(approved)
-        await query.answer("Allowed" if approved else "Denied", show_alert=False)
+        await _answer_query(query, "Allowed" if approved else "Denied", show_alert=False)
 
         try:
             status = "✅ Allowed" if approved else "❌ Denied"
@@ -2331,7 +3032,7 @@ class MessageOrchestrator:
     ) -> None:
         """Handle cd: callbacks — switch directory and resume session if available."""
         query = update.callback_query
-        await query.answer()
+        await _answer_query(query)
 
         data = query.data
         _, project_name = data.split(":", 1)

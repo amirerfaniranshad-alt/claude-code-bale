@@ -35,6 +35,22 @@ with a Bale compatibility layer and features for controlling Claude Code session
   pushed to Bale as they appear (~1.5 s poll), followed by a **separate notice when the turn finishes** ("the work is done —
   waiting for your next instruction") and a **final notice when the session's window/process closes** ("completely
   finished"). The watch position is persisted, so restarting the bot neither duplicates nor loses messages.
+* **Button menu** — a persistent bottom keyboard (sessions, new session, history, watch, model, effort, status, repo, help,
+  restart) so you rarely type a command. Button taps run the command only; they are never forwarded to Claude.
+* **New session in a chosen folder** — `/new` shows the project folders under `APPROVED_DIRECTORY` as buttons (or
+  `/new <folder>`); the next message starts a fresh session there.
+* **Live sessions at a glance** — `/sessions` starts with a "running now" block (⚡ busy / 💤 idle, folder, last activity)
+  read from `~/.claude/sessions/*.json`, with a 👁 button that starts a live watch on that session.
+* **Sessions from Bale appear in the desktop app** — on Windows with the Claude desktop app, a session started from the bot
+  gets a sidebar record in `%LOCALAPPDATA%\Claude-3p\claude-code-sessions\…\local_<uuid>.json` (linked by
+  `cliSessionId`; existing records are never modified). It shows up after the desktop app restarts.
+  `CLAUDE_DESKTOP_SESSION_SYNC=false` turns this off.
+* **Follows the desktop app's gateway and models** — with `CLAUDE_DYNAMIC_GATEWAY=true` (Windows), before each turn the bot
+  reads the gateway key/URL from the desktop app's running Claude Code processes and falls back to `.env`. `/model` lists the
+  gateway's Claude models as buttons; the choice is saved in `app/data/model_override.json`.
+* **Stays up without a console window** — `install-autostart.ps1` registers a per-user scheduled task (at logon + every
+  minute) that runs `bot-watchdog.py` with `pythonw.exe` (no console window ever appears) and restarts the bot if it died.
+  `stop-bot.ps1` pauses it on purpose; `start-bot.ps1` resumes.
 * **`/restart` that works on Windows** — spawns a detached replacement process before exiting instead of dying silently.
 * **No per-request cost cap** — `max_budget_usd` is not sent to the SDK. A resumed session reports a *cumulative* session
   cost, so any per-request cap would trip immediately on a large existing session.
@@ -44,10 +60,11 @@ with a Bale compatibility layer and features for controlling Claude Code session
 | Command | What it does |
 |---|---|
 | `/start` | Welcome message and current working directory |
-| `/new` | Start a fresh session and forget a persisted `/sessions` attachment |
+| `/new [folder]` | Start a fresh session (folder picker buttons, or a folder name/path) and forget a persisted `/sessions` attachment |
 | `/status` | Current directory, active session (first 8 chars), effort, cost estimate |
 | `/verbose [0\|1\|2]` | How much progress Claude shows while working |
-| `/effort [level]` | Set Claude reasoning effort |
+| `/effort [level]` | Set Claude reasoning effort (buttons without an argument) |
+| `/model [id\|default\|list]` | Pick a Claude model offered by the gateway (buttons without an argument) |
 | `/repo` | List repositories under `APPROVED_DIRECTORY` / switch workspace |
 | `/sessions [word]` | List the 10 newest Claude Code sessions (or search all by word) with attach buttons; 🟢 = live right now |
 | `/attach <id or prefix>` | Attach this chat to an existing session |
@@ -56,6 +73,7 @@ with a Bale compatibility layer and features for controlling Claude Code session
 | `/watch` | Live-follow the active session's replies in Bale |
 | `/watch <id or prefix>` | Live-follow a specific session |
 | `/watch off` | Stop the live watch |
+| `/menu` / `/help` | Show the button menu and a short guide |
 | `/restart` | Restart the bot process |
 
 A message that is not a command is sent to Claude as the next prompt of the active session.
@@ -102,7 +120,8 @@ Then start the bot:
 ```powershell
 .\start-bot.ps1               # run in this terminal (Ctrl+C to stop)
 .\start-bot.ps1 -Background   # hidden process; logs in app\logs\, PID in app\logs\bot.pid
-.\stop-bot.ps1                # stop the background bot
+.\stop-bot.ps1                # stop the background bot (and pause the watchdog)
+.\install-autostart.ps1       # keep it running: scheduled task at logon + every minute (-Status / -Uninstall)
 ```
 
 Check that it is alive in Bale: send `/start`, then `/sessions`, `/attach <id>`, `/history`, `/watch`.
@@ -162,15 +181,17 @@ while Bale traffic goes direct. (`TELEGRAM_PROXY` is optional and only used for 
 * Sessions whose working directory is outside `APPROVED_DIRECTORY` are never listed, attached, shown or watched.
 * **Tests:** the test suite is the upstream one plus tests for the fork. Run it with `PYTHONUTF8=1` on Windows. With the
   versions installed from PyPI today (`claude-agent-sdk 0.2.200` / `mcp 2.4.0`, newer than `poetry.lock`) a handful of
-  upstream `test_sdk_integration.py` tests and one boundary test fail for reasons unrelated to this fork; the suite has
-  been run with 748 passing unit tests and 6 such pre-existing failures.
+  upstream `test_sdk_integration.py` tests and one boundary test fail for reasons unrelated to this fork.
+  Last run: 809 unit tests passing (depending on the installed SDK version, up to 6 of those upstream tests can fail).
 
 ### Project layout
 
 ```
 claude-code-bale/
 ├── start-bot.ps1          # Windows launcher (foreground / -Background)
-├── stop-bot.ps1           # stop the background bot
+├── stop-bot.ps1           # stop the background bot (pauses the watchdog)
+├── bot-watchdog.py        # restarts the bot if it is not running (run by the scheduled task with pythonw.exe)
+├── install-autostart.ps1  # register / remove the scheduled task
 ├── LICENSE                # MIT (with upstream attribution)
 └── app/                   # fork of claude-code-telegram v1.9.0
     ├── .env.example       # configuration example (copy to app/.env)
@@ -213,6 +234,21 @@ see [LICENSE](LICENSE).
   به بله می‌آید؛ بعد یک **اعلان جدا برای پایان نوبت** («کار تمام شد — منتظر دستور بعدی توست») و یک **اعلان نهایی وقتی
   پنجره/پروسهٔ سشن بسته می‌شود** («کاملاً تمام شد»). جایگاه واچ ذخیره می‌شود، پس ری‌استارت ربات نه پیام تکراری می‌دهد و نه
   پیامی گم می‌کند.
+* **منوی دکمه‌ای** — کیبورد ثابت پایین صفحه (سشن‌ها، سشن جدید، تاریخچه، واچ، مدل، افورت، وضعیت، ریپو، راهنما، ری‌استارت) تا
+  کمتر دستور تایپ کنی. لمس دکمه فقط همان دستور را اجرا می‌کند و هرگز به Claude فرستاده نمی‌شود.
+* **سشن جدید در پوشهٔ دلخواه** — `/new` پوشه‌های پروژهٔ زیر `APPROVED_DIRECTORY` را دکمه‌ای نشان می‌دهد (یا `/new <پوشه>`)؛
+  پیام بعدی یک سشن تازه در همان پوشه شروع می‌کند.
+* **سشن‌های در حال اجرا با یک نگاه** — `/sessions` با بخش «در حال اجرا» شروع می‌شود (⚡ مشغول / 💤 بیکار، پوشه، آخرین فعالیت)
+  از `~/.claude/sessions/*.json`، با دکمهٔ 👁 که واچ زندهٔ همان سشن را روشن می‌کند.
+* **سشن‌های بله در اپ دسکتاپ دیده می‌شوند** — روی ویندوز با اپ دسکتاپ Claude، سشنی که از ربات شروع شود یک رکورد سایدبار در
+  `%LOCALAPPDATA%\Claude-3p\claude-code-sessions\…\local_<uuid>.json` می‌گیرد (با `cliSessionId`؛ رکوردهای موجود هرگز تغییر
+  نمی‌کنند) و بعد از ری‌استارت اپ دسکتاپ دیده می‌شود. با `CLAUDE_DESKTOP_SESSION_SYNC=false` خاموش می‌شود.
+* **پیروی از گیت‌وی و مدل‌های اپ دسکتاپ** — با `CLAUDE_DYNAMIC_GATEWAY=true` (ویندوز) ربات قبل از هر نوبت کلید/آدرس گیت‌وی را
+  از پردازه‌های Claude Code اپ دسکتاپ می‌خواند و اگر نبود سراغ `.env` می‌رود. `/model` مدل‌های Claude گیت‌وی را دکمه‌ای نشان
+  می‌دهد و انتخاب در `app/data/model_override.json` ذخیره می‌شود.
+* **روشن ماندن بدون پنجرهٔ کنسول** — `install-autostart.ps1` یک تسک زمان‌بندی‌شدهٔ کاربری (هنگام ورود + هر دقیقه) ثبت می‌کند
+  که `bot-watchdog.py` را با `pythonw.exe` اجرا می‌کند (هیچ پنجره‌ای باز نمی‌شود) و اگر ربات افتاده بود دوباره بالا می‌آوردش.
+  `stop-bot.ps1` عمداً متوقفش می‌کند و `start-bot.ps1` دوباره راهش می‌اندازد.
 * **`/restart` روی ویندوز** — قبل از خروج، یک پردازهٔ جایگزین detached می‌سازد (به‌جای مردن بی‌صدا).
 * **بدون سقف هزینهٔ هر درخواست** — `max_budget_usd` به SDK داده نمی‌شود؛ چون سشن resume‌شده هزینهٔ تجمعی گزارش می‌کند و هر
   سقفی روی سشن بزرگ فوراً خطا می‌داد.
@@ -222,10 +258,11 @@ see [LICENSE](LICENSE).
 | دستور | کار |
 |---|---|
 | `/start` | پیام خوش‌آمد و پوشهٔ کاری فعلی |
-| `/new` | شروع سشن تازه و فراموش‌کردن اتصال ذخیره‌شدهٔ `/sessions` |
+| `/new [پوشه]` | شروع سشن تازه (انتخاب پوشه با دکمه، یا نام/مسیر پوشه) و فراموش‌کردن اتصال ذخیره‌شدهٔ `/sessions` |
 | `/status` | پوشهٔ فعلی، سشن فعال (۸ کاراکتر اول)، effort، برآورد هزینه |
 | `/verbose [0\|1\|2]` | میزان نمایش پیشرفت Claude |
-| `/effort [level]` | تنظیم effort استدلال Claude |
+| `/effort [level]` | تنظیم effort استدلال Claude (بدون آرگومان: دکمه‌ها) |
+| `/model [id\|default\|list]` | انتخاب مدل Claude از فهرست گیت‌وی (بدون آرگومان: دکمه‌ها) |
 | `/repo` | لیست ریپوهای داخل `APPROVED_DIRECTORY` / تغییر فضای کاری |
 | `/sessions [کلمه]` | ۱۰ سشن آخر Claude Code (یا جست‌وجو در همه با کلمه) + دکمهٔ اتصال؛ 🟢 = همین حالا live |
 | `/attach <id یا پیشوند>` | اتصال این چت به یک سشن موجود |
@@ -234,6 +271,7 @@ see [LICENSE](LICENSE).
 | `/watch` | واچ زنده روی پاسخ‌های سشن فعال در بله |
 | `/watch <id یا پیشوند>` | واچ زنده روی یک سشن مشخص |
 | `/watch off` | خاموش‌کردن واچ |
+| `/menu` / `/help` | نمایش منوی دکمه‌ای و راهنمای کوتاه |
 | `/restart` | ری‌استارت پردازهٔ ربات |
 
 هر پیامی که دستور نباشد به‌عنوان پرامپت بعدی به Claude در سشن فعال فرستاده می‌شود.
@@ -280,7 +318,8 @@ notepad app\.env      # مقادیر جدول پایین را پر کن
 ```powershell
 .\start-bot.ps1               # در همین ترمینال (Ctrl+C برای توقف)
 .\start-bot.ps1 -Background   # پردازهٔ مخفی؛ لاگ‌ها در app\logs\ و PID در app\logs\bot.pid
-.\stop-bot.ps1                # توقف ربات پس‌زمینه
+.\stop-bot.ps1                # توقف ربات پس‌زمینه (و مکث نگهبان)
+.\install-autostart.ps1       # همیشه روشن: تسک زمان‌بندی‌شده هنگام ورود + هر دقیقه (-Status / -Uninstall)
 ```
 
 برای تست از بله: `/start`، بعد `/sessions`، `/attach <id>`، `/history`، `/watch`.
@@ -340,15 +379,17 @@ notepad app\.env      # مقادیر جدول پایین را پر کن
 * سشن‌هایی که پوشهٔ کاری‌شان بیرون `APPROVED_DIRECTORY` است هرگز لیست، attach، نمایش یا واچ نمی‌شوند.
 * **تست‌ها:** مجموعهٔ تست همان تست‌های upstream به‌علاوهٔ تست‌های این فورک است. روی ویندوز با `PYTHONUTF8=1` اجرا کن. با
   نسخه‌های فعلی PyPI (`claude-agent-sdk 0.2.200` / `mcp 2.4.0`، جدیدتر از `poetry.lock`) چند تست upstream در
-  `test_sdk_integration.py` و یک تست boundary به دلیلی نامرتبط با این فورک شکست می‌خورند؛ آخرین اجرا ۷۴۸ تست واحد پاس و ۶
-  شکست از قبل موجود بود.
+  `test_sdk_integration.py` و یک تست boundary به دلیلی نامرتبط با این فورک شکست می‌خورند؛ آخرین اجرا: ۸۰۹ تست واحد پاس (بسته به نسخهٔ SDK نصب‌شده، تا ۶
+  تست upstream ممکن است شکست بخورد).
 
 ### ساختار پروژه
 
 ```
 claude-code-bale/
 ├── start-bot.ps1          # اجرا در ویندوز (عادی / -Background)
-├── stop-bot.ps1           # توقف ربات پس‌زمینه
+├── stop-bot.ps1           # توقف ربات پس‌زمینه (مکث نگهبان)
+├── bot-watchdog.py        # اگر ربات نبود روشنش می‌کند (تسک با pythonw.exe اجرایش می‌کند)
+├── install-autostart.ps1  # ثبت / حذف تسک زمان‌بندی‌شده
 ├── LICENSE                # MIT (با ذکر upstream)
 └── app/                   # فورک claude-code-telegram v1.9.0
     ├── .env.example       # نمونهٔ تنظیمات (به app/.env کپی کن)

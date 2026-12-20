@@ -121,6 +121,21 @@ class Settings(BaseSettings):
     claude_model: Optional[str] = Field(
         None, description="Claude model to use (defaults to CLI default if unset)"
     )
+    claude_desktop_session_sync: bool = Field(
+        True,
+        description=("Write a sidebar record into the Claude desktop app's "
+                     "claude-code-sessions index when the bot starts a new "
+                     "session, so the session is visible in the desktop UI"),
+    )
+    claude_dynamic_gateway: bool = Field(
+        True,
+        description=(
+            "Follow the Claude desktop app's inference gateway on Windows: "
+            "read ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL from its live CLI "
+            "child processes before each turn; fall back to .env when none "
+            "is running"
+        ),
+    )
     claude_max_turns: int = Field(
         DEFAULT_CLAUDE_MAX_TURNS, description="Max conversation turns"
     )

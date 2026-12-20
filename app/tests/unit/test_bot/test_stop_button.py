@@ -384,14 +384,26 @@ class TestSDKInterrupt:
             result="partial",
         )
 
-        # First message arrives at t=0.05, second at t=0.5
-        # Interrupt fires at t=0.15 (after first msg, during wait for second)
-        client = _mock_client(assistant_msg, result_msg, delay=0.05)
+        # Deterministic timing: the mock yields the assistant message, signals
+        # `first_message_seen`, then blocks (the ResultMessage never arrives
+        # before the interrupt lands). No wall-clock race with startup work.
+        first_message_seen = asyncio.Event()
+
+        async def receive_until_interrupt():
+            yield assistant_msg
+            first_message_seen.set()
+            await asyncio.sleep(5)
+
+        client = _mock_client(result_msg)
+        query_mock = AsyncMock()
+        query_mock.receive_messages = receive_until_interrupt
+        client._query = query_mock
 
         interrupt_event = asyncio.Event()
 
         async def set_interrupt_soon():
-            await asyncio.sleep(0.08)
+            await first_message_seen.wait()
+            await asyncio.sleep(0.01)
             interrupt_event.set()
 
         with patch("src.claude.sdk_integration.ClaudeSDKClient", return_value=client):

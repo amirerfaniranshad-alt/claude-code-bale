@@ -210,7 +210,9 @@ async def test_watch_current_session_registers_watch(tmp_dir, monkeypatch):
     assert "واچ زنده روشن شد" in body
     assert "🟢" in body
     assert SESSION_ID[:8] in body
-    assert "/watch off" in body
+    # The confirmation carries a stop button instead of typing /watch off
+    markup = update.message.reply_text.call_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "watch:off"
 
 
 async def test_watch_explicit_id_then_off(tmp_dir, monkeypatch):

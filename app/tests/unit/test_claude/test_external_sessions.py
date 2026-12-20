@@ -1,8 +1,12 @@
 """Tests for the /history helpers in src.claude.external_sessions."""
 
+import json
+import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from claude_agent_sdk import SDKSessionInfo
 
 from src.claude import external_sessions as exs
 
@@ -160,3 +164,141 @@ def test_read_session_history_swallows_sdk_errors(monkeypatch):
 )
 def test_clip_helpers(text, limit, expected):
     assert exs.clip_one_line(text, limit) == expected
+
+
+# --- session recency: transcript timestamp beats file mtime -----------------
+
+
+def _ms(iso):
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def _write_jsonl(path, lines, mtime_s):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines)
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(path, (mtime_s, mtime_s))
+
+
+def _sdk_info(session_id, cwd, title, mtime_ms):
+    return SDKSessionInfo(
+        session_id=session_id,
+        summary=title,
+        custom_title=title,
+        first_prompt=title,
+        last_modified=mtime_ms,
+        cwd=str(cwd),
+    )
+
+
+@pytest.fixture
+def recency_world(tmp_path, monkeypatch):
+    """Fake ~/.claude/projects with an old-mtime-bumped session and a fresh one."""
+    projects = tmp_path / "projects"
+    proj_a = projects / "proj-a"
+    proj_b = projects / "proj-b"
+    approved = tmp_path / "work"
+    (approved / "sub").mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+
+    old_ts = "2026-11-02T08:15:00.000Z"
+    new_ts = "2026-12-20T05:51:25.324Z"
+
+    # Old session the desktop app touched: newest mtime, old transcript.
+    _write_jsonl(
+        proj_a / "old-id.jsonl",
+        [
+            {"type": "user", "timestamp": old_ts, "cwd": str(approved)},
+            {"type": "assistant", "timestamp": "2026-11-02T08:16:00.000Z"},
+            {"type": "last-prompt", "lastPrompt": "stale"},
+            {"type": "cost-state", "totalCostUSD": 1.2},
+            {"type": "mode", "mode": "normal"},
+        ],
+        mtime_s=1_795_100_000,  # newest mtime, but old transcript
+    )
+    # Genuinely recent session: older mtime than the stale one.
+    _write_jsonl(
+        proj_b / "fresh-id.jsonl",
+        [
+            {"type": "user", "timestamp": new_ts, "cwd": str(approved)},
+            {"type": "cost-state", "totalCostUSD": 0.1},
+        ],
+        mtime_s=1_750_000_000,
+    )
+    # No timestamped entries at all -> fall back to mtime.
+    _write_jsonl(
+        proj_a / "notime-id.jsonl",
+        [{"type": "mode", "mode": "normal"}, {"type": "tools-used", "tools": []}],
+        mtime_s=1_795_000_000,
+    )
+    # Outside approved_root: must never be returned.
+    _write_jsonl(
+        proj_a / "outside-id.jsonl",
+        [{"type": "user", "timestamp": "2026-12-20T06:00:00.000Z"}],
+        mtime_s=1_795_200_000,
+    )
+
+    infos = [
+        _sdk_info("notime-id", approved, "notime", 1_795_000_000_000),
+        _sdk_info("old-id", approved, "old alpha", 1_795_100_000_000),
+        _sdk_info("fresh-id", approved / "sub", "fresh beta", 1_750_000_000_000),
+        _sdk_info("outside-id", outside, "outside alpha", 1_795_200_000_000),
+    ]
+    monkeypatch.setattr(exs, "list_sessions", lambda limit=None: list(infos))
+    monkeypatch.setattr(exs, "_PROJECTS_DIR", projects)
+    return SimpleNamespace(
+        approved=approved,
+        projects=projects,
+        old_ms=_ms(old_ts),
+        new_ms=_ms(new_ts),
+        old_last_ms=_ms("2026-11-02T08:16:00.000Z"),
+    )
+
+
+def test_session_activity_ms_reads_newest_timestamp(recency_world):
+    paths = exs.session_paths_by_id()
+    assert set(paths) == {"old-id", "fresh-id", "notime-id", "outside-id"}
+    assert exs.session_activity_ms(paths["old-id"]) == recency_world.old_last_ms
+    assert exs.session_activity_ms(paths["fresh-id"]) == recency_world.new_ms
+    assert exs.session_activity_ms(paths["notime-id"]) is None
+    assert exs.session_activity_ms(recency_world.projects / "missing.jsonl") is None
+
+
+def test_session_activity_ms_tolerates_partial_first_line(tmp_path):
+    path = tmp_path / "big.jsonl"
+    lines = [
+        json.dumps({"type": "cost-state", "pad": "x" * 70000}),
+        json.dumps({"type": "user", "timestamp": "2026-06-01T00:00:00.000Z"}),
+        json.dumps({"type": "mode", "mode": "normal"}),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert exs.session_activity_ms(path) == _ms("2026-06-01T00:00:00.000Z")
+
+
+def test_list_attachable_sessions_sorts_by_timestamp_not_mtime(recency_world):
+    out = exs.list_attachable_sessions(recency_world.approved, None, 10)
+    assert [s.session_id for s in out] == ["fresh-id", "notime-id", "old-id"]
+    assert out[0].last_modified == recency_world.new_ms
+    assert out[1].last_modified == 1_795_000_000_000  # no timestamps -> mtime
+    assert out[2].last_modified == recency_world.old_last_ms
+    # Titles and other fields survive the corrected copy.
+    assert out[0].custom_title == "fresh beta"
+
+
+def test_list_attachable_sessions_query_and_limit_after_resort(recency_world):
+    assert [s.session_id for s in exs.list_attachable_sessions(
+        recency_world.approved, "alpha", 10
+    )] == ["old-id"]
+    assert [s.session_id for s in exs.list_attachable_sessions(
+        recency_world.approved, "BETA", 10
+    )] == ["fresh-id"]
+    assert [s.session_id for s in exs.list_attachable_sessions(
+        recency_world.approved, None, 2
+    )] == ["fresh-id", "notime-id"]
+    assert [s.session_id for s in exs.list_attachable_sessions(
+        recency_world.approved, None, 1
+    )] == ["fresh-id"]

@@ -13,8 +13,11 @@ attachment survives a bot restart.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -76,6 +79,30 @@ def approved_dir_for(cwd: Optional[str], approved_root: Path) -> Optional[Path]:
     return None
 
 
+def live_sessions(sessions_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Running Claude Code sessions from ``~/.claude/sessions/<pid>.json``.
+
+    Each running interactive session registers a small JSON file with its
+    pid, sessionId, cwd, name, status (busy/idle/...), entrypoint and
+    updatedAt (epoch ms).  Newest activity first.
+    """
+    base = sessions_dir or (Path.home() / ".claude" / "sessions")
+    rows: List[Dict[str, Any]] = []
+    try:
+        files = list(base.glob("*.json"))
+    except OSError:
+        return rows
+    for f in files:
+        try:
+            data: Any = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("sessionId"), str) and data["sessionId"]:
+            rows.append(data)
+    rows.sort(key=lambda d: d.get("updatedAt") or 0, reverse=True)
+    return rows
+
+
 def live_session_ids() -> Set[str]:
     """Session ids currently held by a running Claude Code process (desktop app).
 
@@ -83,21 +110,84 @@ def live_session_ids() -> Set[str]:
     session. Resuming such a session from the bot may conflict with the open
     window, so the UI marks them.
     """
-    ids: Set[str] = set()
-    sessions_dir = Path.home() / ".claude" / "sessions"
+    return {d["sessionId"] for d in live_sessions()}
+
+
+# The desktop app appends metadata-only records to session JSONL files when it
+# starts (no ``timestamp`` field), which bumps their mtime. Sorting by mtime
+# therefore shows those old sessions as "just now"; true recency is the newest
+# ISO-8601 ``timestamp`` in the transcript itself.
+_PROJECTS_DIR = (
+    Path(os.environ["CLAUDE_CONFIG_DIR"])
+    if os.environ.get("CLAUDE_CONFIG_DIR")
+    else Path.home() / ".claude"
+) / "projects"
+_SESSION_TAIL_BYTES = 64 * 1024
+
+
+def session_paths_by_id(projects_dir: Optional[Path] = None) -> Dict[str, Path]:
+    """Map session id -> ``<project>/<id>.jsonl`` path across all project dirs."""
+    root = projects_dir or _PROJECTS_DIR
+    paths: Dict[str, Path] = {}
     try:
-        files = list(sessions_dir.glob("*.json"))
+        dirs = [d for d in root.iterdir() if d.is_dir()]
     except OSError:
-        return ids
-    for f in files:
+        return paths
+    for d in dirs:
         try:
-            data: Any = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            files = list(d.glob("*.jsonl"))
+        except OSError:
             continue
-        sid = data.get("sessionId") if isinstance(data, dict) else None
-        if isinstance(sid, str) and sid:
-            ids.add(sid)
-    return ids
+        for f in files:
+            paths.setdefault(f.stem, f)
+    return paths
+
+
+def _iso_to_epoch_ms(value: str) -> Optional[int]:
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def session_activity_ms(
+    path: Path, tail_bytes: int = _SESSION_TAIL_BYTES
+) -> Optional[int]:
+    """True last-activity time of a session JSONL file, in epoch milliseconds.
+
+    Reads only the last *tail_bytes* of the file and returns the newest
+    ISO-8601 ``timestamp`` among entries that carry one. Metadata-only records
+    appended by the desktop app (``cost-state``, ``mode``, ...) have no
+    timestamp and are ignored. Returns None if no timestamped entry is found.
+    """
+    try:
+        with path.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - tail_bytes))
+            data = fh.read(tail_bytes)
+    except OSError:
+        return None
+    best: Optional[int] = None
+    for raw in data.splitlines():
+        if b'"timestamp"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue  # partial first line of the tail window
+        ts = entry.get("timestamp") if isinstance(entry, dict) else None
+        if not isinstance(ts, str) or not ts:
+            continue
+        ms = _iso_to_epoch_ms(ts)
+        if ms is not None and (best is None or ms > best):
+            best = ms
+    return best
 
 
 def list_attachable_sessions(
@@ -109,6 +199,10 @@ def list_attachable_sessions(
 
     With *query*, keeps sessions whose title, first prompt or cwd contains it
     (case-insensitive) and searches the full local history.
+
+    Recency is the newest timestamped transcript entry, not file mtime (see
+    ``session_activity_ms``), and the returned ``last_modified`` carries that
+    corrected time.
     """
     try:
         sessions = list_sessions(limit=None)
@@ -116,9 +210,8 @@ def list_attachable_sessions(
         logger.warning("list_sessions failed", error=str(e))
         return []
 
-    sessions = sorted(sessions, key=lambda s: s.last_modified or 0, reverse=True)
     needle = query.lower() if query else None
-    out: List[SDKSessionInfo] = []
+    candidates: List[SDKSessionInfo] = []
     for s in sessions:
         if approved_dir_for(s.cwd, approved_root) is None:
             continue
@@ -128,10 +221,18 @@ def list_attachable_sessions(
             ).lower()
             if needle not in hay:
                 continue
-        out.append(s)
-        if len(out) >= limit:
-            break
-    return out
+        candidates.append(s)
+
+    paths = session_paths_by_id()
+    adjusted: List[SDKSessionInfo] = []
+    for s in candidates:
+        path = paths.get(s.session_id)
+        activity = session_activity_ms(path) if path is not None else None
+        if activity is not None:
+            s = dataclasses.replace(s, last_modified=activity)
+        adjusted.append(s)
+    adjusted.sort(key=lambda s: s.last_modified or 0, reverse=True)
+    return adjusted[: max(0, limit)]
 
 
 def find_session(identifier: str) -> Optional[SDKSessionInfo]:
